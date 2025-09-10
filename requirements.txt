@@ -85,3 +85,11 @@ xformers==0.0.27.post2
 xxhash==3.5.0
 yarl==1.11.1
 zipp==3.21.0
+
+# Quantum computing dependencies for SQD algorithm (optional)
+# Install with: pip install qiskit qiskit-addon-sqd ffsim pyscf qiskit-ibm-runtime
+# qiskit>=2.0.0
+# qiskit-addon-sqd>=0.11.0
+# ffsim>=0.0.50
+# pyscf>=2.0.0
+# qiskit-ibm-runtime>=0.20.0
