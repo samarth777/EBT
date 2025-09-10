@@ -12,6 +12,7 @@ import random
 import os
 from model.model_utils import *
 from model.replay_buffer import CausalReplayBuffer
+from model.quantum_sqd import create_sqd_energy_minimizer
 
 
 class EBT_NLP(L.LightningModule):
@@ -49,6 +50,13 @@ class EBT_NLP(L.LightningModule):
             init_whole_model_weights(self.vocab_to_embed, self.hparams.weight_initialization_method, weight_initialization_gain=self.hparams.weight_initialization_gain)
 
         self.transformer = setup_ebt(self.hparams)
+        
+        # Initialize SQD (Sample-based Quantum Diagonalization) energy minimizer
+        self.use_sqd = getattr(self.hparams, 'use_sqd_quantum_algorithm', False)
+        if self.use_sqd:
+            self.sqd_minimizer = create_sqd_energy_minimizer(
+                self.hparams, self.vocab_size, self.hparams.embedding_dim
+            )
         
         self.finished_warming_up = False
 
@@ -109,6 +117,68 @@ class EBT_NLP(L.LightningModule):
             else:
                 mcmc_steps.append(step)
 
+        # Choose energy minimization method: classical MCMC or quantum SQD
+        if self.use_sqd:
+            # Use Sample-based Quantum Diagonalization (SQD) for energy minimization
+            predicted_distributions, predicted_energies = self._quantum_energy_minimization(
+                predicted_tokens, real_embeddings_input, mcmc_steps, start_pos, learning, return_raw_logits
+            )
+        else:
+            # Use classical MCMC energy minimization (original implementation)
+            predicted_distributions, predicted_energies = self._classical_energy_minimization(
+                predicted_tokens, real_embeddings_input, mcmc_steps, alpha, langevin_dynamics_noise_std,
+                start_pos, learning, return_raw_logits
+            )
+
+        return predicted_distributions, predicted_energies
+
+    def _quantum_energy_minimization(
+        self, predicted_tokens, real_embeddings_input, mcmc_steps, start_pos, learning, return_raw_logits
+    ):
+        """Quantum energy minimization using SQD algorithm."""
+        def energy_function(token_predictions):
+            """Energy function for SQD algorithm."""
+            batch_size, seq_length, vocab_size = token_predictions.shape
+            
+            # Convert predictions to embeddings
+            if self.hparams.normalize_initial_condition:
+                normalized_tokens = self.softmax(token_predictions)
+                if self.hparams.vocab_to_embed_uses_prob_dist:
+                    predicted_embeddings = torch.matmul(normalized_tokens, self.embeddings.weight)
+                else:
+                    predicted_embeddings = self.vocab_to_embed(normalized_tokens)
+            else:
+                predicted_embeddings = self.vocab_to_embed(token_predictions)
+            
+            # Compute energy using transformer
+            all_embeddings = torch.cat((real_embeddings_input, predicted_embeddings), dim=1)
+            energy_preds = self.transformer(all_embeddings, start_pos=start_pos, mcmc_step=len(mcmc_steps)-1)
+            return energy_preds.reshape(-1, 1)
+        
+        # Apply SQD quantum energy minimization
+        quantum_distributions, quantum_energies = self.sqd_minimizer(
+            predicted_tokens, energy_function, len(mcmc_steps)
+        )
+        
+        # Process outputs for compatibility with classical interface
+        processed_distributions = []
+        for dist in quantum_distributions:
+            if return_raw_logits:
+                processed_distributions.append(dist)
+            else:
+                processed_distributions.append(self.log_softmax(dist).reshape(-1, self.vocab_size))
+        
+        return processed_distributions, quantum_energies
+
+    def _classical_energy_minimization(
+        self, predicted_tokens, real_embeddings_input, mcmc_steps, alpha, langevin_dynamics_noise_std,
+        start_pos, learning, return_raw_logits
+    ):
+        """Classical MCMC energy minimization (original implementation)."""
+        predicted_distributions = []
+        predicted_energies = []
+        batch_size, seq_length = predicted_tokens.shape[:2]
+        
         with torch.set_grad_enabled(True):
             for i, mcmc_step in enumerate(mcmc_steps):
                 
@@ -151,7 +221,7 @@ class EBT_NLP(L.LightningModule):
                 # predicted_tokens_grad has shape B, S, V
                 
                 if self.hparams.clamp_futures_grad:
-                    min_and_max = self.hparams.clamp_futures_grad_max_change / (self.alpha) # use self.alpha and not random alpha to clamp
+                    min_and_max = self.hparams.clamp_futures_grad_max_change / (alpha) # use self.alpha and not random alpha to clamp
                     # predicted_tokens_grad = scale_clamp(predicted_tokens_grad, -min_and_max, min_and_max)
                     predicted_tokens_grad = torch.clamp(predicted_tokens_grad, min = -min_and_max, max = min_and_max)
                     
